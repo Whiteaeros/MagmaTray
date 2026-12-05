@@ -19,7 +19,7 @@ No looping video or fake bouncing circles — the wax heats, rises, cools, and d
 ## What you can do with it
 
 - **Float it anywhere, click right through it** — Pin a frameless, resizable 3D lamp to any corner of your screen. Mouse clicks pass straight through it unless you click **Move / resize** (drag to move, scroll wheel to resize, right-click to lock back into ghost mode). You can also pin it behind your windows on the desktop.
-- **See-through glass, solid wax** — Turn **Glass opacity** down (`10%–100%`) to make only the tinted liquid glass transparent while the metal cap, base, and glowing wax blobs stay solid.
+- **See-through glass, solid wax** — Turn **Glass opacity** down (`10%–100%`) to make only the tinted liquid glass transparent.
 - **Match any desktop theme** — Click **Edit themes...** to create, rename, edit, or replace as many wax + liquid color combinations as you want with instant live preview, and switch the cap & base between **Brushed Silver**, **Matte Black**, **Vintage Brass**, and **Brushed Copper**.
 - **Play with the lamp** — Click the taskbar icon to open a 5× interactive view where you can drag to spin/tilt the glass in 3D, click to pulse the bottom heater, or tweak **Blob size**, **Viscosity**, and **Speed** live.
 - **Quiet and laptop-friendly** — Uses ~2–3% CPU, automatically stays on integrated graphics on hybrid Intel/AMD + NVIDIA laptops (never wakes your discrete GPU), and automatically pauses to **0% GPU** when you unplug on battery or launch a fullscreen app/game.
