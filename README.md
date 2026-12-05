@@ -3,7 +3,7 @@
 **A glowing 3D lava lamp that lives in your Linux taskbar — or floats transparently right over your desktop.**
 
 <p align="center">
-  <img src="docs/demo.gif" alt="MagmaTray live 3D lava lamp" width="320" />
+  <img src="docs/demo.gif" alt="MagmaTray live 3D lava lamp" width="260" />
 </p>
 
 No looping video or fake bouncing circles — the wax heats, rises, cools, and drifts in real time driven by physics fluid simulation. Spin it in 3D, pulse the heater, match your desktop colors, or float a click-through glass lamp anywhere on screen without getting in your way.
