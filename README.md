@@ -6,7 +6,7 @@
   <img src="docs/demo.gif" alt="MagmaTray live 3D lava lamp" width="240" />
 </p>
 
-No looping video, no pre-baked animation, and no fake bouncing circles. Every blob heats up at the base, swells, pinches off, rises, cools, and drifts back down in real time — and you can drag to spin the bottle in 3D, pulse the heater, match its colors to your desktop, or float a click-through glass lamp anywhere on your screen without getting in the way of your work.
+No looping video or fake bouncing circles — the wax heats, rises, cools, and drifts in real time. Spin it in 3D, pulse the heater, match your desktop colors, or float a click-through glass lamp anywhere on screen without getting in your way.
 
 > **Compatibility:** Built for **Cinnamon on X11** (Linux Mint, Fedora Cinnamon, Arch Cinnamon, etc.). Wayland, GNOME, and KDE are not currently supported.
 
