@@ -1,0 +1,8 @@
+{
+    "uuid": "magmatray@whiteaeros",
+    "name": "MagmaTray",
+    "description": "Real-time 3D two-phase Navier-Stokes GPU lava lamp for the Cinnamon panel and desktop.",
+    "icon": "applications-graphics",
+    "max-instances": "1",
+    "hide-configuration": true
+}

@@ -1,0 +1,7 @@
+applet/magmatray_cfd3d
+applet/magmatray_cfd
+__pycache__/
+*.pyc
+*.bak
+*.rgba
+*.o
