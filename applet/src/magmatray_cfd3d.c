@@ -2301,7 +2301,10 @@ int main(int argc, char **argv) {
         int spf     = argc >= 5 ? atoi(argv[4]) : 5;
         const char *prefix = argc >= 6 ? argv[5] : "/tmp/mt_cap";
         int pal_idx = argc >= 7 ? atoi(argv[6]) : 0;
+        float glass_op = argc >= 8 ? clampf(strtof(argv[7], NULL), 0.10f, 1.0f) : 1.0f;
+        int metal_idx = argc >= 9 ? atoi(argv[8]) : 0;
         if (pal_idx < 0 || pal_idx > 4) pal_idx = 0;
+        if (metal_idx < 0 || metal_idx > 3) metal_idx = 0;
         float size_val = 0.62f, visc = 0.50f;
         for (int k = 0; k < warmup; k++) {
             step_twophase_3d(&sim, 0.065f, visc, size_val, 0.0f);
@@ -2310,8 +2313,8 @@ int main(int argc, char **argv) {
             for (int s = 0; s < spf; s++) {
                 step_twophase_3d(&sim, 0.065f, visc, size_val, 0.0f);
             }
-            float yaw = 0.06f * sinf((float)f * 6.2831853f / (float)nframes);
-            render_twophase_3d(&sim, yaw, 0.08f, size_val, 0.0f, &PALETTES[pal_idx], &METALS[0], 1.0f);
+            float yaw = 0.10f * sinf((float)f * 6.2831853f / (float)nframes);
+            render_twophase_3d(&sim, yaw, 0.08f, size_val, 0.0f, &PALETTES[pal_idx], &METALS[metal_idx], glass_op);
             char path[512];
             snprintf(path, sizeof(path), "%s_%04d.rgba", prefix, f);
             FILE *fp = fopen(path, "wb");
