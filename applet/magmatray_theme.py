@@ -31,6 +31,14 @@ METAL_FINISHES = [
     ("copper", "Brushed Copper"),
 ]
 
+GLITTER_STYLES = [
+    ("silver",     "Silver",               "custom",     "#eef3ff"),
+    ("gold",       "Gold",                 "custom",     "#ffd45a"),
+    ("copper",     "Copper",               "custom",     "#f0945d"),
+    ("iridescent", "Iridescent (rainbow)", "iridescent", "#eef3ff"),
+    ("custom",     "Custom color",         "custom",     None),
+]
+
 DEFAULT_THEMES = [
     {"id": "amethyst", "name": "Amethyst",     "waxHex": "#ec46f5", "liqHex": "#6c24c6"},
     {"id": "sunset",   "name": "Sunset Gold",  "waxHex": "#ff9a1f", "liqHex": "#341876"},
@@ -58,11 +66,20 @@ def load_themes():
     themes = copy.deepcopy(DEFAULT_THEMES)
     active_idx = 0
     metal = "silver"
+    glitter_mode = "custom"
+    glitter_hex = "#eef3ff"
+    glitter_size = 0.28
     if os.path.exists(STATE_PATH):
         try:
             st = json.load(open(STATE_PATH))
             if isinstance(st.get("metalFinish"), str):
                 metal = st["metalFinish"]
+            if st.get("glitterMode") in ("custom", "iridescent"):
+                glitter_mode = st["glitterMode"]
+            if isinstance(st.get("glitterHex"), str) and len(st["glitterHex"].strip()) == 7:
+                glitter_hex = st["glitterHex"].strip().lower()
+            if isinstance(st.get("glitterSize"), (int, float)):
+                glitter_size = max(0.0, min(1.0, float(st["glitterSize"])))
             if isinstance(st.get("themes"), list) and len(st["themes"]) > 0:
                 cleaned = []
                 for idx, t in enumerate(st["themes"]):
@@ -85,17 +102,17 @@ def load_themes():
                 active_idx = st["themeIdx"]
         except Exception:
             pass
-    return themes, active_idx, metal
+    return themes, active_idx, metal, glitter_mode, glitter_hex, glitter_size
 
 
 class ThemeManager(Gtk.Window):
     def __init__(self):
         super().__init__(title="MagmaTray — Theme Manager")
-        self.set_default_size(520, 340)
+        self.set_default_size(530, 430)
         self.set_border_width(14)
         self.set_position(Gtk.WindowPosition.CENTER)
 
-        self.themes, self.active_idx, self.metal = load_themes()
+        self.themes, self.active_idx, self.metal, self.glitter_mode, self.glitter_hex, self.glitter_size = load_themes()
         self._updating_ui = False
         self._next_uid = 1
 
@@ -187,6 +204,37 @@ class ThemeManager(Gtk.Window):
         grid.attach(lbl_m, 0, 3, 1, 1)
         grid.attach(self.combo_metal, 1, 3, 2, 1)
 
+        lbl_gs = Gtk.Label(label="Glitter style:")
+        lbl_gs.set_xalign(0.0)
+        self.combo_glit = Gtk.ComboBoxText()
+        for gid, glabel, _gmode, _ghex in GLITTER_STYLES:
+            self.combo_glit.append(gid, glabel)
+        self.combo_glit.connect("changed", self._on_glitter_style_changed)
+        grid.attach(lbl_gs, 0, 4, 1, 1)
+        grid.attach(self.combo_glit, 1, 4, 2, 1)
+
+        lbl_gc = Gtk.Label(label="Glitter color:")
+        lbl_gc.set_xalign(0.0)
+        self.btn_glit = Gtk.ColorButton()
+        self.btn_glit.set_title("Choose Glitter Color")
+        self.btn_glit.connect("color-set", self._on_glitter_color_pick)
+        self.entry_glit = Gtk.Entry()
+        self.entry_glit.set_width_chars(9)
+        self.entry_glit.connect("activate", self._on_glitter_hex_entry)
+        grid.attach(lbl_gc, 0, 5, 1, 1)
+        grid.attach(self.btn_glit, 1, 5, 1, 1)
+        grid.attach(self.entry_glit, 2, 5, 1, 1)
+
+        lbl_gz = Gtk.Label(label="Flake size:")
+        lbl_gz.set_xalign(0.0)
+        self.scale_glit_size = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0.0, 1.0, 0.05)
+        self.scale_glit_size.set_draw_value(False)
+        self.scale_glit_size.set_hexpand(True)
+        self.scale_glit_size.set_value(self.glitter_size)
+        self.scale_glit_size.connect("value-changed", self._on_glitter_size_changed)
+        grid.attach(lbl_gz, 0, 6, 1, 1)
+        grid.attach(self.scale_glit_size, 1, 6, 2, 1)
+
         tip = Gtk.Label(label="Tip: Edit or replace any built-in theme, or click + New to add your own.")
         tip.set_xalign(0.0)
         tip.set_line_wrap(True)
@@ -212,6 +260,9 @@ class ThemeManager(Gtk.Window):
             "themes": self.themes,
             "activeIdx": self.active_idx,
             "metalFinish": self.metal,
+            "glitterMode": self.glitter_mode,
+            "glitterHex": self.glitter_hex,
+            "glitterSize": round(self.glitter_size, 2),
         })
         tmp = THEME_REQ + ".tmp"
         try:
@@ -267,6 +318,23 @@ class ThemeManager(Gtk.Window):
         self._updating_ui = False
         self._sync_editor()
 
+    def _sync_glitter_ui(self):
+        if self.glitter_mode == "iridescent":
+            active_id = "iridescent"
+        else:
+            active_id = "custom"
+            for gid, _gl, gm, gh in GLITTER_STYLES:
+                if gm == "custom" and gh and gh.lower() == self.glitter_hex.lower():
+                    active_id = gid
+                    break
+        self.combo_glit.set_active_id(active_id)
+        self.btn_glit.set_rgba(hex_to_rgba(self.glitter_hex))
+        self.entry_glit.set_text(self.glitter_hex)
+        is_custom_col = (self.glitter_mode != "iridescent")
+        self.btn_glit.set_sensitive(is_custom_col)
+        self.entry_glit.set_sensitive(is_custom_col)
+        self.scale_glit_size.set_value(self.glitter_size)
+
     def _sync_editor(self):
         self._updating_ui = True
         t = self.themes[self.active_idx]
@@ -275,6 +343,7 @@ class ThemeManager(Gtk.Window):
         self.entry_wax.set_text(t["waxHex"])
         self.btn_liq.set_rgba(hex_to_rgba(t["liqHex"]))
         self.entry_liq.set_text(t["liqHex"])
+        self._sync_glitter_ui()
         self._updating_ui = False
 
     def _on_row_selected(self, _lb, row):
@@ -356,12 +425,59 @@ class ThemeManager(Gtk.Window):
             self.metal = mid
             self._emit_live()
 
+    def _on_glitter_style_changed(self, combo):
+        if self._updating_ui:
+            return
+        gid = combo.get_active_id()
+        for sid, _sl, smode, shex in GLITTER_STYLES:
+            if sid == gid:
+                self.glitter_mode = smode
+                if shex:
+                    self.glitter_hex = shex
+                break
+        self._updating_ui = True
+        self._sync_glitter_ui()
+        self._updating_ui = False
+        self._emit_live()
+
+    def _on_glitter_color_pick(self, _btn):
+        if self._updating_ui:
+            return
+        self.glitter_mode = "custom"
+        self.glitter_hex = rgba_to_hex(self.btn_glit.get_rgba())
+        self._updating_ui = True
+        self._sync_glitter_ui()
+        self._updating_ui = False
+        self._emit_live()
+
+    def _on_glitter_hex_entry(self, _entry):
+        if self._updating_ui:
+            return
+        c = Gdk.RGBA()
+        if c.parse(self.entry_glit.get_text().strip()):
+            self.glitter_mode = "custom"
+            self.glitter_hex = rgba_to_hex(c)
+            self._updating_ui = True
+            self._sync_glitter_ui()
+            self._updating_ui = False
+            self._emit_live()
+
+    def _on_glitter_size_changed(self, scale):
+        if self._updating_ui:
+            return
+        self.glitter_size = max(0.0, min(1.0, float(scale.get_value())))
+        self._emit_live()
+
     def _on_reset_defaults(self, _btn):
         self.themes = copy.deepcopy(DEFAULT_THEMES)
         self.active_idx = 0
         self.metal = "silver"
+        self.glitter_mode = "custom"
+        self.glitter_hex = "#eef3ff"
+        self.glitter_size = 0.28
         self._updating_ui = True
         self.combo_metal.set_active(0)
+        self._sync_glitter_ui()
         self._updating_ui = False
         self._rebuild_list()
         self._emit_live()

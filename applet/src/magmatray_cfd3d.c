@@ -43,6 +43,7 @@
 
 /* Lagrangian wax carrier parcel count (multiple of 128 for tiled GPU compute) */
 #define NPART 1024
+#define NGLITTER 384
 
 /* 3D Two-Phase Incompressible Navier-Stokes Fluid Grid (cubic voxels, dx = 0.57) */
 #define FX 32
@@ -1347,6 +1348,7 @@ static const char *CS_RAYMARCH =
 "layout(std430, binding = 0) readonly  buffer PhiVis  { float phiVis[]; };\n"
 "layout(std430, binding = 1) readonly  buffer TempBuf { float temp[]; };\n"
 "layout(std430, binding = 2) writeonly buffer OutBuf  { uint outRgba[]; };\n"
+"layout(std430, binding = 3) writeonly buffer DepthBuf{ float depthBuf[]; };\n"
 "uniform float u_yaw;\n"
 "uniform float u_pitch;\n"
 "uniform float u_heaterBoost;\n"
@@ -1484,6 +1486,7 @@ static const char *CS_RAYMARCH =
 "        uint b8 = uint(clamp(round(outCol.b * 255.0), 0.0, 255.0));\n"
 "        uint a8 = uint(clamp(round(outCol.a * 255.0), 0.0, 255.0));\n"
 "        outRgba[py * OW + px] = r8 | (g8 << 8) | (b8 << 16) | (a8 << 24);\n"
+"        depthBuf[py * OW + px] = -1.0;\n"
 "        return;\n"
 "    }\n"
 "    float camDist = 92.0;\n"
@@ -1523,7 +1526,9 @@ static const char *CS_RAYMARCH =
 "    float glassCov = (tGlassIn > 0.0) ? 1.0 : clamp(1.0 - minGlassD / (pixW * 1.15), 0.0, 1.0);\n"
 "    vec3 lampRgb = vec3(0.0);\n"
 "    float lampA = 0.0;\n"
+"    float glitDepth = -1.0;\n"
 "    if (glassCov > 0.002 && (tGlassIn > 0.0 ? tGlassIn : tMinGlass) < tMetal) {\n"
+"        glitDepth = (tGlassIn > 0.0) ? 1e6 : -1.0;\n"
 "        float tg = (tGlassIn > 0.0) ? tGlassIn : tMinGlass;\n"
 "        vec3 pIn = ro + rd * tg;\n"
 "        vec3 gN = normalize(vec3(pIn.x, -0.19 * length(pIn.xz), pIn.z));\n"
@@ -1571,12 +1576,14 @@ static const char *CS_RAYMARCH =
 "                vec3 N = waxNormal(pW);\n"
 "                float silAA = smoothstep(0.0, 0.16, dot(N, -rdIn));\n"
 "                waxAlpha = 0.25 + 0.75 * silAA;\n"
+"                glitDepth = tGlassIn + waxHitD;\n"
 "                col = mix(col, wCol, waxAlpha);\n"
 "            } else if (maxPhi > 0.37) {\n"
 "                float aa = smoothstep(0.37, 0.48, maxPhi);\n"
 "                vec3 pW = pIn + rdIn * dMaxPhi;\n"
 "                vec3 wCol = shadeWaxPoint(pW, -rdIn, 0.0, dMaxPhi, col);\n"
 "                waxAlpha = aa * 0.75;\n"
+"                if (waxAlpha > 0.45) glitDepth = tGlassIn + dMaxPhi;\n"
 "                col = mix(col, wCol, waxAlpha);\n"
 "            }\n"
 "        }\n"
@@ -1615,6 +1622,278 @@ static const char *CS_RAYMARCH =
 "    uint b8 = uint(clamp(round(finRgb.b * 255.0), 0.0, 255.0));\n"
 "    uint a8 = uint(clamp(round(finA * 255.0), 0.0, 255.0));\n"
 "    outRgba[py * OW + px] = r8 | (g8 << 8) | (b8 << 16) | (a8 << 24);\n"
+"    depthBuf[py * OW + px] = glitDepth;\n"
+"}\n";
+
+/* ==================== 3D FLUID-ADVECTED FLOATING GLITTER ==================== */
+
+static const char *CS_GLITTER_STEP =
+"#version 450 core\n"
+"layout(local_size_x = 64) in;\n"
+"const int NG = 384;\n"
+"const int FX = 32, FY = 48, FZ = 32;\n"
+"const float FDX = 0.57;\n"
+"layout(std430, binding = 0) buffer GlitPos { vec4 gpos[]; };\n"
+"layout(std430, binding = 1) buffer GlitRot { vec4 grot[]; };\n"
+"layout(std430, binding = 2) readonly buffer FVel { vec4 fvel[]; };\n"
+"layout(std430, binding = 3) readonly buffer FPhi { float fphi[]; };\n"
+"uniform float u_dt;\n"
+"uniform float u_time;\n"
+"int fidx(int x, int y, int z) { return (z * FY + y) * FX + x; }\n"
+"float glassR(float y) {\n"
+"    if (y <= 29.8) return mix(3.6, 8.5, clamp((y - 5.2) / 24.6, 0.0, 1.0));\n"
+"    if (y <= 31.2) { float t = clamp((y - 29.8) / 1.4, 0.0, 1.0); return mix(8.5, 8.0, t * t); }\n"
+"    return mix(8.0, 6.8, clamp((y - 31.2) / 1.0, 0.0, 1.0));\n"
+"}\n"
+"vec3 sampleVel(vec3 p) {\n"
+"    vec3 g = vec3((p.x + 9.12) / FDX - 0.5, (p.y - 4.80) / FDX - 0.5, (p.z + 9.12) / FDX - 0.5);\n"
+"    g = clamp(g, vec3(0.0), vec3(FX - 1.001, FY - 1.001, FZ - 1.001));\n"
+"    ivec3 i0 = ivec3(floor(g));\n"
+"    ivec3 i1 = min(i0 + 1, ivec3(FX - 1, FY - 1, FZ - 1));\n"
+"    vec3 f = g - vec3(i0);\n"
+"    vec3 c00 = mix(fvel[fidx(i0.x,i0.y,i0.z)].xyz, fvel[fidx(i1.x,i0.y,i0.z)].xyz, f.x);\n"
+"    vec3 c10 = mix(fvel[fidx(i0.x,i1.y,i0.z)].xyz, fvel[fidx(i1.x,i1.y,i0.z)].xyz, f.x);\n"
+"    vec3 c01 = mix(fvel[fidx(i0.x,i0.y,i1.z)].xyz, fvel[fidx(i1.x,i0.y,i1.z)].xyz, f.x);\n"
+"    vec3 c11 = mix(fvel[fidx(i0.x,i1.y,i1.z)].xyz, fvel[fidx(i1.x,i1.y,i1.z)].xyz, f.x);\n"
+"    return mix(mix(c00, c10, f.y), mix(c01, c11, f.y), f.z);\n"
+"}\n"
+"float samplePhi(vec3 p) {\n"
+"    vec3 g = vec3((p.x + 9.12) / FDX - 0.5, (p.y - 4.80) / FDX - 0.5, (p.z + 9.12) / FDX - 0.5);\n"
+"    g = clamp(g, vec3(0.0), vec3(FX - 1.001, FY - 1.001, FZ - 1.001));\n"
+"    ivec3 i0 = ivec3(floor(g));\n"
+"    ivec3 i1 = min(i0 + 1, ivec3(FX - 1, FY - 1, FZ - 1));\n"
+"    vec3 f = g - vec3(i0);\n"
+"    float p00 = mix(fphi[fidx(i0.x,i0.y,i0.z)], fphi[fidx(i1.x,i0.y,i0.z)], f.x);\n"
+"    float p10 = mix(fphi[fidx(i0.x,i1.y,i0.z)], fphi[fidx(i1.x,i1.y,i0.z)], f.x);\n"
+"    float p01 = mix(fphi[fidx(i0.x,i0.y,i1.z)], fphi[fidx(i1.x,i0.y,i1.z)], f.x);\n"
+"    float p11 = mix(fphi[fidx(i0.x,i1.y,i1.z)], fphi[fidx(i1.x,i1.y,i1.z)], f.x);\n"
+"    return mix(mix(p00, p10, f.y), mix(p01, p11, f.y), f.z);\n"
+"}\n"
+"void main() {\n"
+"    int i = int(gl_GlobalInvocationID.x);\n"
+"    if (i >= NG) return;\n"
+"    vec4 gp = gpos[i];\n"
+"    vec4 gr = grot[i];\n"
+"    vec3 p = gp.xyz;\n"
+"    vec3 n = normalize(gr.xyz);\n"
+"    float seed = gp.w;\n"
+"    float dt = clamp(u_dt, 0.005, 0.12);\n"
+"    vec3 vel = sampleVel(p) * 1.45;\n"
+"    float r = length(p.xz);\n"
+"    float gR = glassR(p.y);\n"
+"    float rNorm = r / max(gR, 1.0);\n"
+"    float thermDrift = mix(-0.18, 0.14, smoothstep(0.25, 0.85, rNorm));\n"
+"    vel.y += thermDrift;\n"
+"    float swirl = 0.08 * sin(u_time * 0.45 + seed * 19.3 + p.y * 0.25);\n"
+"    if (r > 0.2) {\n"
+"        vec2 tang = vec2(-p.z, p.x) / r;\n"
+"        vel.xz += tang * swirl;\n"
+"    }\n"
+"    p += vel * dt;\n"
+"    float phi = samplePhi(p);\n"
+"    if (phi > 0.18) {\n"
+"        float e = 0.55;\n"
+"        vec3 grad = vec3(\n"
+"            samplePhi(p + vec3(e,0,0)) - samplePhi(p - vec3(e,0,0)),\n"
+"            samplePhi(p + vec3(0,e,0)) - samplePhi(p - vec3(0,e,0)),\n"
+"            samplePhi(p + vec3(0,0,e)) - samplePhi(p - vec3(0,0,e))\n"
+"        );\n"
+"        float gl = length(grad);\n"
+"        if (gl > 1e-4) {\n"
+"            p -= (grad / gl) * clamp((phi - 0.18) * 1.15, 0.0, 0.85) * dt * 6.0;\n"
+"        } else {\n"
+"            p.y -= 0.4 * dt;\n"
+"        }\n"
+"    }\n"
+"    if (p.y < 5.70) {\n"
+"        p.y = 5.70;\n"
+"        if (r > 0.15) p.xz += (p.xz / r) * 0.25 * dt;\n"
+"    }\n"
+"    if (p.y > 30.85) {\n"
+"        p.y = 30.85;\n"
+"        if (r > 0.15) p.xz -= (p.xz / r) * 0.35 * dt;\n"
+"    }\n"
+"    float maxR = max(0.5, glassR(p.y) - 0.36);\n"
+"    float r2 = length(p.xz);\n"
+"    if (r2 > maxR) p.xz *= maxR / r2;\n"
+"    float eV = 0.57;\n"
+"    vec3 vxP = sampleVel(p + vec3(eV,0,0)), vxM = sampleVel(p - vec3(eV,0,0));\n"
+"    vec3 vyP = sampleVel(p + vec3(0,eV,0)), vyM = sampleVel(p - vec3(0,eV,0));\n"
+"    vec3 vzP = sampleVel(p + vec3(0,0,eV)), vzM = sampleVel(p - vec3(0,0,eV));\n"
+"    vec3 curl = vec3(\n"
+"        (vyP.z - vyM.z) - (vzP.y - vzM.y),\n"
+"        (vzP.x - vzM.x) - (vxP.z - vxM.z),\n"
+"        (vxP.y - vxM.y) - (vyP.x - vyM.x)\n"
+"    ) * (0.5 / eV);\n"
+"    vec3 baseSpin = vec3(\n"
+"        sin(seed * 37.1 + 0.7),\n"
+"        cos(seed * 53.7 + 1.9),\n"
+"        sin(seed * 71.3 + 3.1)\n"
+"    ) * 0.65;\n"
+"    vec3 omega = baseSpin + curl * 0.85;\n"
+"    n = normalize(n + cross(omega, n) * dt);\n"
+"    gpos[i] = vec4(p, seed);\n"
+"    grot[i] = vec4(n, gr.w + dt * (0.7 + 0.5 * fract(seed * 13.7)));\n"
+"}\n";
+
+static const char *CS_GLITTER_SPLAT =
+"#version 450 core\n"
+"layout(local_size_x = 64) in;\n"
+"const int NG = 384;\n"
+"const int OW = 210, OH = 300;\n"
+"layout(std430, binding = 0) readonly buffer GlitPos  { vec4 gpos[]; };\n"
+"layout(std430, binding = 1) readonly buffer GlitRot  { vec4 grot[]; };\n"
+"layout(std430, binding = 2) readonly buffer DepthBuf { float depthBuf[]; };\n"
+"layout(std430, binding = 3) buffer GlitAcc { uint glitAcc[]; };\n"
+"uniform int u_activeCount;\n"
+"uniform int u_glitterMode;\n"
+"uniform float u_glitterSize;\n"
+"uniform vec3 u_glitterCol;\n"
+"uniform vec3 u_liqCenter;\n"
+"uniform vec3 u_waxHot;\n"
+"uniform float u_yaw;\n"
+"uniform float u_pitch;\n"
+"uniform float u_heaterBoost;\n"
+"float glassR(float y) {\n"
+"    if (y <= 29.8) return mix(3.6, 8.5, clamp((y - 5.2) / 24.6, 0.0, 1.0));\n"
+"    if (y <= 31.2) { float t = clamp((y - 29.8) / 1.4, 0.0, 1.0); return mix(8.5, 8.0, t * t); }\n"
+"    return mix(8.0, 6.8, clamp((y - 31.2) / 1.0, 0.0, 1.0));\n"
+"}\n"
+"void main() {\n"
+"    int i = int(gl_GlobalInvocationID.x);\n"
+"    if (i >= NG || i >= u_activeCount) return;\n"
+"    vec4 gp = gpos[i];\n"
+"    vec4 gr = grot[i];\n"
+"    vec3 p = gp.xyz;\n"
+"    vec3 N = normalize(gr.xyz);\n"
+"    float seed = gp.w;\n"
+"    float camDist = 92.0;\n"
+"    float cy = cos(u_yaw), sya = sin(u_yaw);\n"
+"    float cp = cos(u_pitch), sp = sin(u_pitch);\n"
+"    vec3 fwd = vec3(-sya * cp, sp, -cy * cp);\n"
+"    vec3 right = vec3(cy, 0.0, -sya);\n"
+"    vec3 down = -cross(fwd, right);\n"
+"    vec3 target = vec3(0.0, 20.0, 0.0);\n"
+"    vec3 ro = target - fwd * camDist;\n"
+"    vec3 rel = p - ro;\n"
+"    float tCam = dot(rel, fwd);\n"
+"    if (tCam < 10.0) return;\n"
+"    float tFlake = length(rel);\n"
+"    vec3 V = -rel / tFlake;\n"
+"    float xCam = dot(rel, right);\n"
+"    float yCam = dot(rel, down);\n"
+"    float gR = max(glassR(p.y), 1.0);\n"
+"    float rNorm = clamp(abs(xCam) / gR, 0.0, 1.0);\n"
+"    float xRef = xCam * (1.0 + 0.14 * (1.0 - rNorm * rNorm));\n"
+"    float sx = xRef * (camDist / tCam);\n"
+"    float sy = 20.0 + yCam * (camDist / tCam);\n"
+"    float fpx = ((sx + 14.0) / 28.0) * float(OW) - 0.5;\n"
+"    float fpy = (sy / 40.0) * float(OH) - 0.5;\n"
+"    int cpx = int(round(fpx));\n"
+"    int cpy = int(round(fpy));\n"
+"    if (cpx < 1 || cpx >= OW - 1 || cpy < 1 || cpy >= OH - 1) return;\n"
+"    if (dot(N, V) < 0.0) N = -N;\n"
+"    float ndotv = clamp(dot(N, V), 0.0, 1.0);\n"
+"    vec3 Lkey = normalize(vec3(-0.45, -0.32, 0.83));\n"
+"    vec3 Lrim = normalize(vec3( 0.58, -0.18, 0.79));\n"
+"    vec3 toBulb = vec3(0.0, 32.2, 0.0) - p;\n"
+"    float dBulb = length(toBulb);\n"
+"    vec3 Lbulb = toBulb / max(dBulb, 0.001);\n"
+"    float bulbAtten = (1.65 + u_heaterBoost * 0.55) / (0.52 + 0.0042 * dBulb * dBulb);\n"
+"    float diffKey = abs(dot(N, Lkey));\n"
+"    float diffBulb = abs(dot(N, Lbulb)) * bulbAtten;\n"
+"    float specKey  = pow(max(0.0, dot(N, normalize(Lkey  + V))), 26.0);\n"
+"    float specRim  = pow(max(0.0, dot(N, normalize(Lrim  + V))), 24.0);\n"
+"    float specBulb = pow(max(0.0, dot(N, normalize(Lbulb + V))), 16.0) * bulbAtten;\n"
+"    float glint = clamp(specKey * 2.1 + specRim * 1.45 + specBulb * 1.55, 0.0, 2.2);\n"
+"    vec3 baseCol;\n"
+"    if (u_glitterMode == 1) {\n"
+"        float phase = ndotv * 2.3 + fract(seed * 7.31) * 3.0 + p.y * 0.04 + gr.w * 0.10;\n"
+"        vec3 rainbow = 0.56 + 0.44 * cos(6.2831853 * (phase + vec3(0.0, 0.33, 0.67)));\n"
+"        baseCol = mix(rainbow, vec3(1.0), 0.12);\n"
+"    } else {\n"
+"        baseCol = u_glitterCol;\n"
+"    }\n"
+"    /* Physical flat mirror foil: uniform die-cut hex flake, moody off-angle, sharp bright flash on mirror alignment (no fake star halo) */\n"
+"    float lit = clamp(0.22 + 0.46 * diffKey + 0.34 * diffBulb, 0.16, 1.05);\n"
+"    vec3 flashCol = mix(baseCol, vec3(1.0), 0.52);\n"
+"    vec3 flakeCol = baseCol * lit + flashCol * glint;\n"
+"    flakeCol = mix(flakeCol, u_waxHot, clamp(bulbAtten * 0.18 * (0.4 + 0.6 * diffBulb), 0.0, 0.32));\n"
+"    float depthFrac = clamp((tCam - (camDist - gR)) / max(2.0 * gR, 1.0), 0.0, 1.0);\n"
+"    flakeCol = mix(flakeCol, mix(flakeCol, u_liqCenter * 1.15, 0.42), depthFrac * 0.72);\n"
+"    flakeCol = clamp(flakeCol, 0.0, 1.45);\n"
+"    float resScale = float(OW) / 210.0;\n"
+"    float perspScale = camDist / tCam;\n"
+"    float baseRad = mix(0.58, 1.85, clamp(u_glitterSize, 0.0, 1.0));\n"
+"    float radPx = baseRad * (0.95 + 0.10 * fract(seed * 11.17)) * perspScale * resScale;\n"
+"    int boxR = int(ceil(radPx + 1.0));\n"
+"    if (boxR > 7) boxR = 7;\n"
+"    vec2 nProj = vec2(dot(N, right), dot(N, down));\n"
+"    float npLen = length(nProj);\n"
+"    vec2 uAxis = npLen > 1e-3 ? (nProj / npLen) : vec2(1.0, 0.0);\n"
+"    vec2 vAxis = vec2(-uAxis.y, uAxis.x);\n"
+"    float squash = max(0.20, ndotv);\n"
+"    float baseAlpha = clamp((0.26 + 0.74 * clamp(glint * 0.70, 0.0, 1.0)) * (1.0 - depthFrac * 0.34), 0.14, 1.0);\n"
+"    for (int dy = -boxR; dy <= boxR; dy++) {\n"
+"        int py = cpy + dy;\n"
+"        if (py < 0 || py >= OH) continue;\n"
+"        for (int dx = -boxR; dx <= boxR; dx++) {\n"
+"            int px = cpx + dx;\n"
+"            if (px < 0 || px >= OW) continue;\n"
+"            int pid = py * OW + px;\n"
+"            float dBuf = depthBuf[pid];\n"
+"            if (dBuf < 0.0 || tFlake > dBuf - 0.18) continue;\n"
+"            vec2 d = vec2(float(px) - fpx, float(py) - fpy);\n"
+"            float du = dot(d, uAxis) / (radPx * squash);\n"
+"            float dv = dot(d, vAxis) / radPx;\n"
+"            float hexD = max(abs(du), abs(du) * 0.5 + abs(dv) * 0.866);\n"
+"            float aaW = 0.55 / max(radPx, 0.55);\n"
+"            float core = 1.0 - smoothstep(1.0 - aaW, 1.0 + aaW, hexD);\n"
+"            float cov = clamp(core * baseAlpha, 0.0, 1.0);\n"
+"            if (cov < 0.01) continue;\n"
+"            uint aFix = uint(round(cov * 256.0));\n"
+"            uint rFix = uint(round(flakeCol.r * cov * 256.0));\n"
+"            uint gFix = uint(round(flakeCol.g * cov * 256.0));\n"
+"            uint bFix = uint(round(flakeCol.b * cov * 256.0));\n"
+"            int ao = pid * 4;\n"
+"            atomicAdd(glitAcc[ao + 0], rFix);\n"
+"            atomicAdd(glitAcc[ao + 1], gFix);\n"
+"            atomicAdd(glitAcc[ao + 2], bFix);\n"
+"            atomicAdd(glitAcc[ao + 3], aFix);\n"
+"        }\n"
+"    }\n"
+"}\n";
+
+static const char *CS_GLITTER_BLEND =
+"#version 450 core\n"
+"layout(local_size_x = 16, local_size_y = 16) in;\n"
+"const int OW = 210, OH = 300;\n"
+"layout(std430, binding = 0) buffer OutBuf  { uint outRgba[]; };\n"
+"layout(std430, binding = 1) buffer GlitAcc { uint glitAcc[]; };\n"
+"void main() {\n"
+"    int px = int(gl_GlobalInvocationID.x);\n"
+"    int py = int(gl_GlobalInvocationID.y);\n"
+"    if (px >= OW || py >= OH) return;\n"
+"    int pid = py * OW + px;\n"
+"    int ao = pid * 4;\n"
+"    uint aFix = glitAcc[ao + 3];\n"
+"    if (aFix == 0u) return;\n"
+"    float ga = clamp(float(aFix) / 256.0, 0.0, 1.0);\n"
+"    vec3 gPremul = vec3(float(glitAcc[ao + 0]), float(glitAcc[ao + 1]), float(glitAcc[ao + 2])) / 256.0;\n"
+"    glitAcc[ao + 0] = 0u;\n"
+"    glitAcc[ao + 1] = 0u;\n"
+"    glitAcc[ao + 2] = 0u;\n"
+"    glitAcc[ao + 3] = 0u;\n"
+"    uint dstPx = outRgba[pid];\n"
+"    vec3 dstRgb = vec3(float(dstPx & 255u), float((dstPx >> 8) & 255u), float((dstPx >> 16) & 255u)) / 255.0;\n"
+"    float dstA = float((dstPx >> 24) & 255u) / 255.0;\n"
+"    float outA = clamp(ga + dstA * (1.0 - ga), 0.0, 1.0);\n"
+"    vec3 outRgb = outA > 1e-4 ? clamp((gPremul + dstRgb * dstA * (1.0 - ga)) / outA, 0.0, 1.0) : dstRgb;\n"
+"    uint r8 = uint(clamp(round(outRgb.r * 255.0), 0.0, 255.0));\n"
+"    uint g8 = uint(clamp(round(outRgb.g * 255.0), 0.0, 255.0));\n"
+"    uint b8 = uint(clamp(round(outRgb.b * 255.0), 0.0, 255.0));\n"
+"    uint a8 = uint(clamp(round(outA * 255.0), 0.0, 255.0));\n"
+"    outRgba[pid] = r8 | (g8 << 8) | (b8 << 16) | (a8 << 24);\n"
 "}\n";
 
 /* ======================== 3D TWO-PHASE ENGINE HOST ======================== */
@@ -1628,6 +1907,8 @@ typedef struct {
     GLuint prog_dens, prog_step;
     /* Render volume shaders (56x84x56 -> 210x300) */
     GLuint prog_clear, prog_splat, prog_resolve, prog_smooth, prog_ray;
+    /* Floating 3D glitter shaders (NGLITTER=384) */
+    GLuint prog_glit_step, prog_glit_splat, prog_glit_blend;
 
     /* Wax particle SSBOs */
     GLuint buf_pos[2], buf_vel[2], buf_norm;
@@ -1643,7 +1924,9 @@ typedef struct {
     /* 56x84x56 Render volume SSBOs */
     GLuint buf_acc_phi, buf_acc_temp;
     GLuint buf_phi_vis[2], buf_temp_vis;
-    GLuint buf_out;
+    GLuint buf_out, buf_depth;
+    /* 3D Glitter SSBOs */
+    GLuint buf_glit_pos, buf_glit_rot, buf_glit_acc;
 
     int cur;
     int f_vel_cur;
@@ -1768,6 +2051,43 @@ static void init_particles_3d(SimTwoPhase3D *s) {
     init_fluid_grid(s);
 }
 
+static void init_glitter_3d(SimTwoPhase3D *s) {
+    uint32_t saved_rng = g_rng;
+    g_rng = 0x61177E85u;
+    float h_gpos[NGLITTER * 4];
+    float h_grot[NGLITTER * 4];
+    for (int i = 0; i < NGLITTER; i++) {
+        /* Distribute uniformly by volume through the conical glass chamber */
+        float uY = frand01();
+        float y = lerpf(5.85f, 30.65f, powf(uY, 0.72f));
+        float maxR = fmaxf(0.55f, glass_hw(y) - 0.45f);
+        float r = sqrtf(frand01()) * maxR;
+        float ang = frand01() * 6.2831853f;
+        h_gpos[i * 4 + 0] = cosf(ang) * r;
+        h_gpos[i * 4 + 1] = y;
+        h_gpos[i * 4 + 2] = sinf(ang) * r;
+        h_gpos[i * 4 + 3] = frand01();
+        float ct = frand01() * 2.0f - 1.0f;
+        float st = sqrtf(fmaxf(0.0f, 1.0f - ct * ct));
+        float phi = frand01() * 6.2831853f;
+        h_grot[i * 4 + 0] = st * cosf(phi);
+        h_grot[i * 4 + 1] = ct;
+        h_grot[i * 4 + 2] = st * sinf(phi);
+        h_grot[i * 4 + 3] = frand01() * 6.2831853f;
+    }
+    p_glBindBuffer(GL_SHADER_STORAGE_BUFFER, s->buf_glit_pos);
+    p_glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(h_gpos), h_gpos, GL_DYNAMIC_COPY);
+    p_glBindBuffer(GL_SHADER_STORAGE_BUFFER, s->buf_glit_rot);
+    p_glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(h_grot), h_grot, GL_DYNAMIC_COPY);
+    uint32_t *zacc = calloc((size_t)OUT_PIX * 4u, sizeof(uint32_t));
+    if (zacc) {
+        p_glBindBuffer(GL_SHADER_STORAGE_BUFFER, s->buf_glit_acc);
+        p_glBufferData(GL_SHADER_STORAGE_BUFFER, (GLsizeiptr)((size_t)OUT_PIX * 4u * sizeof(uint32_t)), zacc, GL_DYNAMIC_COPY);
+        free(zacc);
+    }
+    g_rng = saved_rng;
+}
+
 static void init_sim3d(SimTwoPhase3D *s) {
     memset(s, 0, sizeof(*s));
     s->prog_f_clear   = compile_cs(CS_F_P2G_CLEAR,   "f_clear");
@@ -1789,6 +2109,9 @@ static void init_sim3d(SimTwoPhase3D *s) {
     s->prog_resolve   = compile_cs(CS_RESOLVE_VOL,   "vol_resolve");
     s->prog_smooth    = compile_cs(CS_SMOOTH_1D,     "vol_smooth");
     s->prog_ray       = compile_cs(CS_RAYMARCH,      "vol_raymarch");
+    s->prog_glit_step = compile_cs(CS_GLITTER_STEP,  "glit_step");
+    s->prog_glit_splat= compile_cs(CS_GLITTER_SPLAT, "glit_splat");
+    s->prog_glit_blend= compile_cs(CS_GLITTER_BLEND, "glit_blend");
 
     /* Particle SSBOs */
     s->buf_pos[0]   = make_ssbo(sizeof(s->h_pos), NULL);
@@ -1825,8 +2148,13 @@ static void init_sim3d(SimTwoPhase3D *s) {
     s->buf_phi_vis[1] = make_ssbo(NVOX * sizeof(float), NULL);
     s->buf_temp_vis   = make_ssbo(NVOX * sizeof(float), NULL);
     s->buf_out        = make_ssbo(OUT_PIX * sizeof(uint32_t), NULL);
+    s->buf_depth      = make_ssbo(OUT_PIX * sizeof(float), NULL);
+    s->buf_glit_pos   = make_ssbo(NGLITTER * 4 * sizeof(float), NULL);
+    s->buf_glit_rot   = make_ssbo(NGLITTER * 4 * sizeof(float), NULL);
+    s->buf_glit_acc   = make_ssbo((size_t)OUT_PIX * 4u * sizeof(uint32_t), NULL);
 
     init_particles_3d(s);
+    init_glitter_3d(s);
 }
 
 static inline void dispatch_fluid(void) {
@@ -2021,6 +2349,17 @@ static void step_twophase_3d(SimTwoPhase3D *s, float dt, float visc, float size_
     p_glDispatchCompute(NPART / 128, 1, 1);
     p_glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
     s->cur = nxt;
+
+    /* 6. Advect & tumble 3D glitter micro-flakes in the live Navier-Stokes water currents */
+    p_glUseProgram(s->prog_glit_step);
+    p_glUniform1f(p_glGetUniformLocation(s->prog_glit_step, "u_dt"), dt);
+    p_glUniform1f(p_glGetUniformLocation(s->prog_glit_step, "u_time"), s->sim_time);
+    p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, s->buf_glit_pos);
+    p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, s->buf_glit_rot);
+    p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, s->buf_f_vel[s->f_vel_cur]);
+    p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, s->buf_f_phi[0]);
+    p_glDispatchCompute((NGLITTER + 63) / 64, 1, 1);
+    p_glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 }
 
 typedef struct {
@@ -2048,9 +2387,14 @@ static const MetalFinish *find_metal(const char *buf) {
 }
 
 static void render_twophase_3d(SimTwoPhase3D *s, float yaw, float pitch, float size_val, float boost,
-                               const Palette *pal, const MetalFinish *metal, float glass_opacity) {
+                               const Palette *pal, const MetalFinish *metal, float glass_opacity,
+                               float glitter_density, float glitter_size, int glitter_mode, const float glitter_rgb[3]) {
     if (!metal) metal = &METALS[0];
+    static const float def_glit[3] = {0.93f, 0.95f, 1.0f};
+    if (!glitter_rgb) glitter_rgb = def_glit;
     glass_opacity = clampf(glass_opacity, 0.08f, 1.0f);
+    glitter_density = clampf(glitter_density, 0.0f, 1.0f);
+    glitter_size = clampf(glitter_size, 0.0f, 1.0f);
     float sz_u = clampf((size_val - 0.40f) / 0.70f, 0.0f, 1.0f);
     float splat_r = lerpf(1.62f, 1.88f, sz_u);
     float iso_scale = lerpf(3.05f, 3.60f, sz_u);
@@ -2114,8 +2458,35 @@ static void render_twophase_3d(SimTwoPhase3D *s, float yaw, float pitch, float s
     p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, s->buf_phi_vis[0]);
     p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, s->buf_temp_vis);
     p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, s->buf_out);
+    p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, s->buf_depth);
     p_glDispatchCompute((OUT_W + 15) / 16, (OUT_H + 15) / 16, 1);
     p_glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
+
+    int active_glit = (int)roundf(glitter_density * (float)NGLITTER);
+    if (active_glit > 0) {
+        p_glUseProgram(s->prog_glit_splat);
+        p_glUniform1i(p_glGetUniformLocation(s->prog_glit_splat, "u_activeCount"), active_glit);
+        p_glUniform1i(p_glGetUniformLocation(s->prog_glit_splat, "u_glitterMode"), glitter_mode ? 1 : 0);
+        p_glUniform1f(p_glGetUniformLocation(s->prog_glit_splat, "u_glitterSize"), glitter_size);
+        p_glUniform3f(p_glGetUniformLocation(s->prog_glit_splat, "u_glitterCol"), glitter_rgb[0], glitter_rgb[1], glitter_rgb[2]);
+        p_glUniform3f(p_glGetUniformLocation(s->prog_glit_splat, "u_liqCenter"), pal->liq_center[0], pal->liq_center[1], pal->liq_center[2]);
+        p_glUniform3f(p_glGetUniformLocation(s->prog_glit_splat, "u_waxHot"), pal->wax_hot[0], pal->wax_hot[1], pal->wax_hot[2]);
+        p_glUniform1f(p_glGetUniformLocation(s->prog_glit_splat, "u_yaw"), yaw);
+        p_glUniform1f(p_glGetUniformLocation(s->prog_glit_splat, "u_pitch"), pitch);
+        p_glUniform1f(p_glGetUniformLocation(s->prog_glit_splat, "u_heaterBoost"), boost);
+        p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, s->buf_glit_pos);
+        p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, s->buf_glit_rot);
+        p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, s->buf_depth);
+        p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, s->buf_glit_acc);
+        p_glDispatchCompute((active_glit + 63) / 64, 1, 1);
+        p_glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+
+        p_glUseProgram(s->prog_glit_blend);
+        p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, s->buf_out);
+        p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, s->buf_glit_acc);
+        p_glDispatchCompute((OUT_W + 15) / 16, (OUT_H + 15) / 16, 1);
+        p_glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
+    }
 
     p_glBindBuffer(GL_SHADER_STORAGE_BUFFER, s->buf_out);
     p_glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(s->h_rgba), s->h_rgba);
@@ -2303,6 +2674,18 @@ int main(int argc, char **argv) {
         int pal_idx = argc >= 7 ? atoi(argv[6]) : 0;
         float glass_op = argc >= 8 ? clampf(strtof(argv[7], NULL), 0.10f, 1.0f) : 1.0f;
         int metal_idx = argc >= 9 ? atoi(argv[8]) : 0;
+        float glit_dens = argc >= 10 ? clampf(strtof(argv[9], NULL), 0.0f, 1.0f) : 0.0f;
+        int glit_mode = (argc >= 11 && strcmp(argv[10], "iridescent") == 0) ? 1 : 0;
+        float glit_rgb[3] = {0.93f, 0.95f, 1.0f};
+        if (argc >= 12 && argv[11][0] == '#' && strlen(argv[11]) >= 7) {
+            unsigned int rgb = 0;
+            if (sscanf(argv[11] + 1, "%6x", &rgb) == 1) {
+                glit_rgb[0] = ((rgb >> 16) & 0xFFu) / 255.0f;
+                glit_rgb[1] = ((rgb >> 8) & 0xFFu) / 255.0f;
+                glit_rgb[2] = (rgb & 0xFFu) / 255.0f;
+            }
+        }
+        float glit_size = argc >= 13 ? clampf(strtof(argv[12], NULL), 0.0f, 1.0f) : 0.28f;
         if (pal_idx < 0 || pal_idx > 4) pal_idx = 0;
         if (metal_idx < 0 || metal_idx > 3) metal_idx = 0;
         float size_val = 0.62f, visc = 0.50f;
@@ -2314,7 +2697,8 @@ int main(int argc, char **argv) {
                 step_twophase_3d(&sim, 0.065f, visc, size_val, 0.0f);
             }
             float yaw = 0.10f * sinf((float)f * 6.2831853f / (float)nframes);
-            render_twophase_3d(&sim, yaw, 0.08f, size_val, 0.0f, &PALETTES[pal_idx], &METALS[metal_idx], glass_op);
+            render_twophase_3d(&sim, yaw, 0.08f, size_val, 0.0f, &PALETTES[pal_idx], &METALS[metal_idx], glass_op,
+                               glit_dens, glit_size, glit_mode, glit_rgb);
             char path[512];
             snprintf(path, sizeof(path), "%s_%04d.rgba", prefix, f);
             FILE *fp = fopen(path, "wb");
@@ -2355,7 +2739,7 @@ int main(int argc, char **argv) {
                                               &orphans, &nans, sbuf, sizeof(sbuf),
                                               &w_spd, &w_tmin, &w_tmax);
                 float yaw = mode_seq ? (0.12f * snap_idx) : ((float)snap_idx * (6.2831853f / 8.0f));
-                render_twophase_3d(&sim, yaw, 0.08f, size_val, 0.0f, &PALETTES[pal_idx], &METALS[0], 1.0f);
+                render_twophase_3d(&sim, yaw, 0.08f, size_val, 0.0f, &PALETTES[pal_idx], &METALS[0], 1.0f, 0.0f, 0.28f, 0, NULL);
                 printf("step %4d (t=%5.1f) | blobs=%d %-18s orph=%2d | T/M/B=%2.0f/%2.0f/%2.0f%% | comY=%5.2f | waxT=%4.1f/%4.1fC | H2O v=%.3f T=%.0f..%.0fC | nan=%d\n",
                        k, sim.sim_time, nblobs, sbuf, orphans, top_p, mid_p, bot_p, com_y, avg_t, max_t, w_spd, w_tmin, w_tmax, nans);
                 if (prefix) {
@@ -2375,7 +2759,7 @@ int main(int argc, char **argv) {
         for (int r = 0; r < 20; r++) {
             step_twophase_3d(&sim, 0.065f, visc, size_val, 0.0f);
             step_twophase_3d(&sim, 0.065f, visc, size_val, 0.0f);
-            render_twophase_3d(&sim, r * 0.1f, 0.08f, size_val, 0.0f, &PALETTES[pal_idx], &METALS[0], 1.0f);
+            render_twophase_3d(&sim, r * 0.1f, 0.08f, size_val, 0.0f, &PALETTES[pal_idx], &METALS[0], 1.0f, 0.0f, 0.28f, 0, NULL);
         }
         p_glFinish();
         double full_ms = (now_sec() - tr0) * 1000.0 / 20.0;
@@ -2424,6 +2808,9 @@ int main(int argc, char **argv) {
     hdr->height = OUT_H;
 
     float c_speed = 0.28f, c_visc = 0.50f, c_size = 0.62f, c_boost = 0.0f, c_glass_op = 1.0f;
+    float c_glit_dens = 0.0f, c_glit_size = 0.28f;
+    int c_glit_mode = 0; /* 0 = custom metallic color, 1 = iridescent */
+    float c_glit_rgb[3] = {0.93f, 0.95f, 1.0f};
     float c_yaw = 0.0f, c_pitch = 0.08f, auto_spin = 0.0f;
     float cur_yaw = 0.0f;
     int c_paused = 0;
@@ -2436,6 +2823,8 @@ int main(int argc, char **argv) {
     float avg_t = 54.0f, max_t = 70.0f;
     int nans = 0;
     float last_r_yaw = -999.0f, last_r_pitch = -999.0f, last_r_size = -1.0f, last_r_op = -1.0f;
+    float last_r_glit_d = -1.0f, last_r_glit_s = -1.0f, last_r_glit_r = -1.0f, last_r_glit_g = -1.0f, last_r_glit_b = -1.0f;
+    int last_r_glit_m = -1;
     const Palette *last_r_pal = NULL;
     const MetalFinish *last_r_metal = NULL;
     float last_r_wax0 = -1.0f, last_r_liq0 = -1.0f;
@@ -2443,7 +2832,7 @@ int main(int argc, char **argv) {
     {
         FILE *cf0 = fopen(ctrl_path, "rb");
         if (cf0) {
-            char buf[768];
+            char buf[1024];
             size_t nr = fread(buf, 1, sizeof(buf) - 1, cf0);
             fclose(cf0);
             buf[nr] = '\0';
@@ -2455,6 +2844,10 @@ int main(int argc, char **argv) {
             if ((p = strstr(buf, "\"pitch\":"))) c_pitch = clampf(strtof(p + 8, NULL), -0.45f, 0.45f);
             if ((p = strstr(buf, "\"autoSpin\":"))) auto_spin = (strstr(p + 11, "true") == p + 11) ? 1.0f : 0.0f;
             if ((p = strstr(buf, "\"floatOpacity\":"))) c_glass_op = clampf(strtof(p + 15, NULL), 0.10f, 1.0f);
+            if ((p = strstr(buf, "\"glitterDensity\":"))) c_glit_dens = clampf(strtof(p + 17, NULL), 0.0f, 1.0f);
+            if ((p = strstr(buf, "\"glitterSize\":"))) c_glit_size = clampf(strtof(p + 14, NULL), 0.0f, 1.0f);
+            c_glit_mode = (strstr(buf, "\"glitterMode\":\"iridescent\"") || strstr(buf, "\"glitterMode\": \"iridescent\"")) ? 1 : 0;
+            parse_hex_color(buf, "glitterHex", c_glit_rgb);
             c_pal = find_palette(buf, &custom_pal);
             c_metal = find_metal(buf);
         }
@@ -2471,7 +2864,7 @@ int main(int argc, char **argv) {
         if (c_paused || (poll_div++ % 2) == 0) {
             FILE *cf = fopen(ctrl_path, "rb");
             if (cf) {
-                char buf[768];
+                char buf[1024];
                 size_t nr = fread(buf, 1, sizeof(buf) - 1, cf);
                 fclose(cf);
                 buf[nr] = '\0';
@@ -2485,6 +2878,10 @@ int main(int argc, char **argv) {
                 if ((p = strstr(buf, "\"autoSpin\":"))) auto_spin = (strstr(p + 11, "true") == p + 11) ? 1.0f : 0.0f;
                 if ((p = strstr(buf, "\"paused\":"))) c_paused = (strstr(p + 9, "true") == p + 9);
                 if ((p = strstr(buf, "\"floatOpacity\":"))) c_glass_op = clampf(strtof(p + 15, NULL), 0.10f, 1.0f);
+                if ((p = strstr(buf, "\"glitterDensity\":"))) c_glit_dens = clampf(strtof(p + 17, NULL), 0.0f, 1.0f);
+            if ((p = strstr(buf, "\"glitterSize\":"))) c_glit_size = clampf(strtof(p + 14, NULL), 0.0f, 1.0f);
+                c_glit_mode = (strstr(buf, "\"glitterMode\":\"iridescent\"") || strstr(buf, "\"glitterMode\": \"iridescent\"")) ? 1 : 0;
+                parse_hex_color(buf, "glitterHex", c_glit_rgb);
                 if ((p = strstr(buf, "\"hb\":"))) c_hb = (uint32_t)strtoul(p + 5, NULL, 10);
                 c_pal = find_palette(buf, &custom_pal);
                 c_metal = find_metal(buf);
@@ -2508,6 +2905,12 @@ int main(int argc, char **argv) {
             || (fabsf(c_pitch - last_r_pitch) > 1e-4f)
             || (fabsf(c_size - last_r_size) > 1e-4f)
             || (fabsf(c_glass_op - last_r_op) > 1e-4f)
+            || (fabsf(c_glit_dens - last_r_glit_d) > 1e-4f)
+            || (fabsf(c_glit_size - last_r_glit_s) > 1e-4f)
+            || (c_glit_mode != last_r_glit_m)
+            || (fabsf(c_glit_rgb[0] - last_r_glit_r) > 1e-4f)
+            || (fabsf(c_glit_rgb[1] - last_r_glit_g) > 1e-4f)
+            || (fabsf(c_glit_rgb[2] - last_r_glit_b) > 1e-4f)
             || (c_pal != last_r_pal)
             || (c_metal != last_r_metal)
             || (fabsf(c_pal->wax_mid[0] - last_r_wax0) > 1e-4f)
@@ -2534,8 +2937,11 @@ int main(int argc, char **argv) {
             }
         }
 
-        render_twophase_3d(&sim, total_yaw, c_pitch, c_size, c_boost, c_pal, c_metal, c_glass_op);
+        render_twophase_3d(&sim, total_yaw, c_pitch, c_size, c_boost, c_pal, c_metal, c_glass_op,
+                           c_glit_dens, c_glit_size, c_glit_mode, c_glit_rgb);
         last_r_yaw = total_yaw; last_r_pitch = c_pitch; last_r_size = c_size; last_r_op = c_glass_op;
+        last_r_glit_d = c_glit_dens; last_r_glit_s = c_glit_size; last_r_glit_m = c_glit_mode;
+        last_r_glit_r = c_glit_rgb[0]; last_r_glit_g = c_glit_rgb[1]; last_r_glit_b = c_glit_rgb[2];
         last_r_pal = c_pal; last_r_metal = c_metal;
         last_r_wax0 = c_pal->wax_mid[0]; last_r_liq0 = c_pal->liq_center[0];
         memcpy(rgba_out, sim.h_rgba, sizeof(sim.h_rgba));

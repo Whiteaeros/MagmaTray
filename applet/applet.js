@@ -39,6 +39,13 @@ const METALS = [
     { id: "copper", label: "Brushed Copper" },
 ];
 
+const GLITTER_STYLES = [
+    { id: "silver",     label: "Silver",               mode: "custom",     hex: "#eef3ff" },
+    { id: "gold",       label: "Gold",                 mode: "custom",     hex: "#ffd45a" },
+    { id: "copper",     label: "Copper",               mode: "custom",     hex: "#f0945d" },
+    { id: "iridescent", label: "Iridescent (rainbow)", mode: "iridescent", hex: "#eef3ff" },
+];
+
 function sendTermPid(pid) {
     if (!pid || pid <= 0) return;
     try {
@@ -734,6 +741,10 @@ class LavaLampApplet extends Applet.Applet {
         this._floatOpacity = 1.0;
         this._floatLayer = "above"; // "above" (always on top) or "below" (desktop behind windows)
         this._metalFinish = "silver";
+        this._glitterDensity = 0.0;
+        this._glitterSize = 0.28; // 0.0 (fine) -> 1.0 (chunky uniform foil hexes)
+        this._glitterMode = "custom"; // "custom" | "iridescent"
+        this._glitterHex = "#eef3ff";
         this._pauseOnBattery = true;
         this._pauseOnFullscreen = true;
         this._autoPauseReason = null; // null | "battery" | "fullscreen"
@@ -1168,6 +1179,10 @@ class LavaLampApplet extends Applet.Applet {
                 waxHex: cur.waxHex || "#ec46f5",
                 liqHex: cur.liqHex || "#6c24c6",
                 metal: this._metalFinish || "silver",
+                glitterDensity: Number(this._glitterDensity.toFixed(2)),
+                glitterSize: Number(this._glitterSize.toFixed(2)),
+                glitterMode: this._glitterMode || "custom",
+                glitterHex: this._glitterHex || "#eef3ff",
                 paused: this._effectivePaused(),
                 speed: Number(this._speedVal.toFixed(3)),
                 visc: Number(this._viscVal.toFixed(3)),
@@ -1548,6 +1563,18 @@ class LavaLampApplet extends Applet.Applet {
         );
         this._opacityLbl = opGroup.lbl;
 
+        // Floating glitter density slider (0% = Off, 100% = full suspended 3D flakes)
+        const glitGroup = addSliderGroup(
+            this._glitterDensity,
+            (norm) => {
+                this._glitterDensity = clamp(norm, 0.0, 1.0);
+                this._writeCtrlShm();
+                this._updateControlsUi();
+            }
+        );
+        this._glitterLbl = glitGroup.lbl;
+        this._glitterSlider = glitGroup.slider;
+
         // Bottom action pills row 1: Pulse Heater + Pause/Resume
         let actionBox = new St.BoxLayout({ style: "padding: 4px 14px 4px 14px; spacing: 8px;" });
         const pillStyle = "font-size: 11px; color: #e2daf0; background-color: rgba(255,255,255,0.09); border-radius: 6px; padding: 4px 10px;";
@@ -1681,6 +1708,25 @@ class LavaLampApplet extends Applet.Applet {
         this._updateControlsUi();
     }
 
+    _glitterStyleLabel() {
+        if (this._glitterMode === "iridescent") return "Iridescent";
+        const hx = (this._glitterHex || "#eef3ff").toLowerCase();
+        const preset = GLITTER_STYLES.find((g) => g.mode === "custom" && g.hex.toLowerCase() === hx);
+        return preset ? preset.label : hx;
+    }
+
+    _setGlitterPreset(styleObj) {
+        this._glitterMode = styleObj.mode;
+        this._glitterHex = styleObj.hex;
+        if (this._glitterDensity < 0.05) {
+            this._glitterDensity = 0.45;
+            if (this._glitterSlider) this._glitterSlider.setValue(this._glitterDensity);
+        }
+        this._saveState();
+        this._writeCtrlShm();
+        this._updateControlsUi();
+    }
+
     _checkAutoPause() {
         let nextReason = null;
         if (this._pauseOnFullscreen && hasFullscreenWindow()) {
@@ -1773,6 +1819,15 @@ class LavaLampApplet extends Applet.Applet {
                     if (typeof req.metalFinish === "string" && METALS.some((m) => m.id === req.metalFinish)) {
                         this._metalFinish = req.metalFinish;
                     }
+                    if (req.glitterMode === "iridescent" || req.glitterMode === "custom") {
+                        this._glitterMode = req.glitterMode;
+                    }
+                    if (typeof req.glitterHex === "string" && /^#[0-9a-fA-F]{6}$/.test(req.glitterHex.trim())) {
+                        this._glitterHex = req.glitterHex.trim().toLowerCase();
+                    }
+                    if (typeof req.glitterSize === "number" && !isNaN(req.glitterSize)) {
+                        this._glitterSize = clamp(req.glitterSize, 0.0, 1.0);
+                    }
                     this._rebuildThemeSwatches();
                     this._rebuildContextColorMenu();
                     this._setPalette(idx);
@@ -1852,6 +1907,10 @@ class LavaLampApplet extends Applet.Applet {
         if (this._viscLbl) this._viscLbl.set_text("Viscosity: " + Math.round(this._viscVal * 100) + "%");
         if (this._speedLbl) this._speedLbl.set_text("Speed: " + this._speedVal.toFixed(2) + "×");
         if (this._opacityLbl) this._opacityLbl.set_text("Glass opacity: " + Math.round(this._floatOpacity * 100) + "%");
+        if (this._glitterLbl) {
+            const gp = Math.round(this._glitterDensity * 100);
+            this._glitterLbl.set_text(gp <= 0 ? "Glitter: Off" : ("Glitter: " + gp + "% (" + this._glitterStyleLabel() + ")"));
+        }
         if (this._pauseBtnLbl) this._pauseBtnLbl.set_text(this._paused ? "Resume" : "Pause");
         if (this._pauseItem) this._pauseItem.label.set_text(this._paused ? "Resume" : "Pause");
         if (this._heatBtnLbl) this._heatBtnLbl.set_text(this._heaterBoost > 0.35 ? "Heating..." : "Pulse heater");
@@ -1874,6 +1933,16 @@ class LavaLampApplet extends Applet.Applet {
         }
         if (this._metalItems) {
             this._metalItems.forEach((it, j) => it.setShowDot(METALS[j].id === this._metalFinish));
+        }
+        if (this._glitterItems) {
+            const hx = (this._glitterHex || "#eef3ff").toLowerCase();
+            this._glitterItems.forEach((it, j) => {
+                const st = GLITTER_STYLES[j];
+                const match = (st.mode === "iridescent")
+                    ? (this._glitterMode === "iridescent")
+                    : (this._glitterMode !== "iridescent" && st.hex.toLowerCase() === hx);
+                it.setShowDot(match);
+            });
         }
         if (this._layerItem) {
             this._layerItem.label.set_text(this._floatLayer === "below" ? "Keep floating lamp on top" : "Pin floating lamp behind windows");
@@ -1941,6 +2010,18 @@ class LavaLampApplet extends Applet.Applet {
                     if (typeof data.metalFinish === "string" && METALS.some((m) => m.id === data.metalFinish)) {
                         this._metalFinish = data.metalFinish;
                     }
+                    if (typeof data.glitterDensity === "number" && !isNaN(data.glitterDensity)) {
+                        this._glitterDensity = clamp(data.glitterDensity, 0.0, 1.0);
+                    }
+                    if (typeof data.glitterSize === "number" && !isNaN(data.glitterSize)) {
+                        this._glitterSize = clamp(data.glitterSize, 0.0, 1.0);
+                    }
+                    if (data.glitterMode === "iridescent" || data.glitterMode === "custom") {
+                        this._glitterMode = data.glitterMode;
+                    }
+                    if (typeof data.glitterHex === "string" && /^#[0-9a-fA-F]{6}$/.test(data.glitterHex.trim())) {
+                        this._glitterHex = data.glitterHex.trim().toLowerCase();
+                    }
                     if (typeof data.pauseOnBattery === "boolean") {
                         this._pauseOnBattery = data.pauseOnBattery;
                     }
@@ -1968,6 +2049,10 @@ class LavaLampApplet extends Applet.Applet {
                 floatOpacity: Number(this._floatOpacity.toFixed(2)),
                 floatLayer: this._floatLayer,
                 metalFinish: this._metalFinish,
+                glitterDensity: Number(this._glitterDensity.toFixed(2)),
+                glitterSize: Number(this._glitterSize.toFixed(2)),
+                glitterMode: this._glitterMode,
+                glitterHex: this._glitterHex,
                 pauseOnBattery: this._pauseOnBattery,
                 pauseOnFullscreen: this._pauseOnFullscreen,
             });
@@ -2000,6 +2085,20 @@ class LavaLampApplet extends Applet.Applet {
             this._metalItems.push(item);
         });
         this._applet_context_menu.addMenuItem(metalSub);
+
+        let glitterSub = new PopupMenu.PopupSubMenuMenuItem("Glitter color");
+        this._glitterItems = [];
+        GLITTER_STYLES.forEach((g) => {
+            let item = new PopupMenu.PopupMenuItem(g.label);
+            item.connect("activate", () => this._setGlitterPreset(g));
+            glitterSub.menu.addMenuItem(item);
+            this._glitterItems.push(item);
+        });
+        glitterSub.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        let customGlitItem = new PopupMenu.PopupMenuItem("Custom glitter color...");
+        customGlitItem.connect("activate", () => this._openThemePicker());
+        glitterSub.menu.addMenuItem(customGlitItem);
+        this._applet_context_menu.addMenuItem(glitterSub);
 
         let powerSub = new PopupMenu.PopupSubMenuMenuItem("Power saving");
         this._batItem = new PopupMenu.PopupSwitchMenuItem("Auto-pause on battery", this._pauseOnBattery);
