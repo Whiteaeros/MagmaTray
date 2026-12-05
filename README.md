@@ -6,7 +6,7 @@
   <img src="docs/demo.gif" alt="MagmaTray live 3D lava lamp" width="240" />
 </p>
 
-No looping video or fake bouncing circles — the wax heats, rises, cools, and drifts in real time. Spin it in 3D, pulse the heater, match your desktop colors, or float a click-through glass lamp anywhere on screen without getting in your way.
+No looping video or fake bouncing circles — the wax heats, rises, cools, and drifts in real time driven by physics fluid simulation. Spin it in 3D, pulse the heater, match your desktop colors, or float a click-through glass lamp anywhere on screen without getting in your way.
 
 > **Compatibility:** Built for **Cinnamon on X11** (Linux Mint, Fedora Cinnamon, Arch Cinnamon, etc.). Wayland, GNOME, and KDE are not currently supported.
 
